@@ -17,11 +17,13 @@ usage: autospec-db <command> [flags]
 
 commands:
   install     provision database, migrations, roles, and ~/.autospec/db.env
+                                              [--require-tls]
   migrate     apply embedded SQL migrations   [--dsn <dsn>]
   emit        emit one event (fire-and-forget, never blocks a run)
   drain       replay the local spool into the database
   sessions    list sessions                   [--stalled] [--threshold 5m]
-  doctor      diagnose configuration and connectivity
+  doctor      diagnose configuration, connectivity and transport security
+                                              [--strict]
   version     print the binary version
 `
 
