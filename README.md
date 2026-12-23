@@ -51,13 +51,41 @@ autospec-db install
 
 | command | what it does |
 |---|---|
-| `install` | config template → create-db-if-missing → migrate → role convergence → `db.env` → verify |
+| `install [--require-tls]` | config template → create-db-if-missing → migrate → role convergence → `db.env` → verify |
 | `migrate [--dsn <dsn>]` | apply embedded migrations (admin creds from `db.conf` by default) |
 | `emit <kind> [k=v]...` | emit one event — fire-and-forget, never blocks or fails a run (`-v` prints the payload) |
 | `drain` | replay the local spool into the database; prints `replayed/dropped/kept` |
 | `sessions [--stalled] [--threshold 5m]` | aligned table of sessions (or the stalled subset) |
-| `doctor` | OK/FAIL report: config, connectivity, TLS, migration status, spool size |
+| `doctor [--strict]` | OK/WARN/FAIL report: config, connectivity, transport security of the admin, emit and read connections, migration status, spool size. Exit 1 on any FAIL (`--strict`: also on WARN) |
 | `version` | print the binary version |
+
+## Transport security (TLS)
+
+`DB_SSLMODE` in `db.conf` is copied into both generated DSNs in `db.env`. The default is
+still `prefer`, which **does not enforce encryption**: if the server refuses TLS the
+client silently continues in plaintext, and the admin password, both role passwords and
+every telemetry row cross the network unencrypted. That state is no longer silent:
+
+- `install` prints a `WARNING:` block on stderr whenever it writes a DSN that does not
+  enforce TLS towards a non-local host. `install --require-tls` (or
+  `AUTOSPEC_DB_REQUIRE_TLS=1`) is the opt-in to enforcement: it raises any weaker mode to
+  `sslmode=require` for the admin connection and both DSNs, and fails if the server
+  cannot do TLS. Set `DB_SSLMODE=require` in `db.conf` to make it permanent.
+- `doctor` runs a counted `tls` check for each of the admin, emit and read connections:
+
+  | situation (non-local host) | verdict |
+  |---|---|
+  | `require` / `verify-ca` / `verify-full` | `OK` |
+  | TLS negotiated, but `prefer`/`allow` would permit a downgrade | `WARN` |
+  | plaintext, explicitly chosen (`sslmode=disable`/`allow`, or `AUTOSPEC_DB_ALLOW_PLAINTEXT=1`) | `WARN` |
+  | plaintext because `prefer` silently fell back | `FAIL` (exit 1) |
+
+  `all N checks OK` is printed only with zero FAILs and zero WARNs. Loopback hosts and
+  unix sockets are always `OK` — nothing leaves the machine.
+
+If your endpoint deliberately has no TLS (lab-internal network), acknowledge it with
+`AUTOSPEC_DB_ALLOW_PLAINTEXT=1` in doctor's environment or `DB_SSLMODE=disable` plus a
+re-run of `install`: doctor then exits 0 but keeps showing the `WARN` lines.
 
 ## Design notes
 

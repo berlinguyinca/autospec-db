@@ -42,13 +42,14 @@ func escapeConninfo(v string) string {
 	return v
 }
 
-// Connect opens a connection from discrete Params.
-func Connect(ctx context.Context, p Params) (*pgx.Conn, error) {
+// conninfo renders the Params as a libpq keyword string (sslmode defaults to
+// "prefer", matching libpq).
+func (p Params) conninfo() string {
 	sslmode := p.SSLMode
 	if sslmode == "" {
 		sslmode = "prefer"
 	}
-	kw := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+	return fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
 		escapeConninfo(p.Host),
 		escapeConninfo(p.Port),
 		escapeConninfo(p.User),
@@ -56,6 +57,11 @@ func Connect(ctx context.Context, p Params) (*pgx.Conn, error) {
 		escapeConninfo(p.Database),
 		escapeConninfo(sslmode),
 	)
+}
+
+// Connect opens a connection from discrete Params.
+func Connect(ctx context.Context, p Params) (*pgx.Conn, error) {
+	kw := p.conninfo()
 	cfg, err := pgx.ParseConfig(kw)
 	if err != nil {
 		return nil, err

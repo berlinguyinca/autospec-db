@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	autospecdb "github.com/berlinguyinca/autospec-db"
@@ -46,6 +47,8 @@ func serr(format string, a ...any) { fmt.Fprintf(os.Stderr, "autospec-db: ERROR:
 func cmdInstall(args []string) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	requireTLS := fs.Bool("require-tls", envTruthy("AUTOSPEC_DB_REQUIRE_TLS"),
+		"enforce sslmode=require (or stricter) for the admin connection and both generated DSNs (env: AUTOSPEC_DB_REQUIRE_TLS=1)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -89,8 +92,14 @@ func cmdInstall(args []string) int {
 		serr("DB_ADMIN_PASSWORD is empty in %s — set it and re-run", confPath)
 		return 1
 	}
-	if conf.SSLMode == "" {
-		conf.SSLMode = "prefer"
+	// The default stays "prefer" for compatibility with endpoints that do not
+	// offer TLS; the weakness is made visible below (transportWarning) and by
+	// `doctor`, and --require-tls is the explicit opt-in to enforcement.
+	configuredMode := conf.SSLMode
+	conf.SSLMode = effectiveSSLMode(configuredMode, *requireTLS)
+	if *requireTLS && conf.SSLMode != configuredMode {
+		say("--require-tls: enforcing sslmode=%s (db.conf has DB_SSLMODE=%s — set DB_SSLMODE=%s there to make it permanent)",
+			conf.SSLMode, orDefault(configuredMode, "<unset>"), conf.SSLMode)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -173,6 +182,13 @@ func cmdInstall(args []string) int {
 		return 1
 	}
 
+	transport, tErr := db.DescribeParams(adminParams(conf, conf.Name, 0))
+	if tErr == nil {
+		for _, l := range transportWarning(transport, db.StateOf(db.UsesTLS(conn)), config.EnvPath()) {
+			fmt.Fprintln(os.Stderr, "autospec-db: "+l)
+		}
+	}
+
 	// ── 7. verification round-trip through the agent role ───────────────
 	if err := probeEmit(ctx, conf, emitPw); err != nil {
 		serr("verification emit through autospec_emit failed: %v", err)
@@ -186,6 +202,58 @@ func cmdInstall(args []string) int {
 	say("→ other machines: copy %s there (scp %s host:~/.autospec/)", envPath, envPath)
 	say("→ dashboards: use AUTOSPEC_DB_READ_DSN from %s (Grafana/Metabase)", envPath)
 	return 0
+}
+
+func envTruthy(name string) bool {
+	v := os.Getenv(name)
+	return v != "" && v != "0"
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+// effectiveSSLMode resolves the sslmode install will use and write into both
+// generated DSNs. Unset defaults to "prefer" (unchanged). With requireTLS any
+// non-enforcing mode is raised to "require"; verify-ca/verify-full are kept.
+func effectiveSSLMode(configured string, requireTLS bool) string {
+	mode := orDefault(configured, "prefer")
+	if requireTLS {
+		switch mode {
+		case "require", "verify-ca", "verify-full":
+		default:
+			return "require"
+		}
+	}
+	return mode
+}
+
+// transportWarning returns the loud WARNING lines install prints when the
+// DSNs it just wrote do not enforce TLS towards a non-loopback host. state is
+// what the installer's own connection negotiated. Nil means nothing to warn
+// about (local host, or sslmode=require and stricter).
+func transportWarning(t db.Transport, state db.TLSState, envPath string) []string {
+	if t.Local() || t.EnforcesTLS() {
+		return nil
+	}
+	var now string
+	switch state {
+	case db.TLSOff:
+		now = "This connection is PLAINTEXT right now: the admin password, both generated role passwords and every telemetry row cross the network unencrypted."
+	case db.TLSOn:
+		now = "TLS was negotiated this time, but nothing enforces it: a client silently continues in plaintext if the server (or anyone in the path) refuses TLS."
+	default:
+		now = "Nothing enforces TLS: credentials may cross the network unencrypted."
+	}
+	return []string{
+		fmt.Sprintf("WARNING: %s was written with sslmode=%s for a non-local host (%s).", envPath, t.SSLMode, strings.Join(t.Hosts, ",")),
+		"WARNING: " + now,
+		"WARNING: affected: AUTOSPEC_DB_DSN (autospec_emit, used by every agent session) and AUTOSPEC_DB_READ_DSN (autospec_read, dashboards).",
+		"WARNING: fix: enable TLS on the server, set DB_SSLMODE=require in db.conf (or re-run `autospec-db install --require-tls`), then verify with `autospec-db doctor`.",
+	}
 }
 
 func migrationCount() int {
